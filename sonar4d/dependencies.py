@@ -139,6 +139,43 @@ def runtime_version(version: str) -> str:
     return match[1]
 
 
+# tool4d 21.0 is the oldest runtime the analyzer supports, so it is the floor of the project's runtime version.
+RUNTIME_FLOOR = (21, 0, 0)
+
+
+def decode_compatibility(value) -> tuple[int, int, int] | None:
+    """Decode a .4DProject compatibilityVersion (MMRL) to (major, R, L), or None when it is not one.
+
+    MM is the major version, R the feature release as one character (0-9, then A = 10, B = 11 ...; 0 for an LTS
+    line) and L the LTS minor version. Compare the tuples, never the raw value: 20A0 is not numeric."""
+    text = str(value).strip().upper() if value is not None else ""
+    if not re.fullmatch(r"\d{2}[0-9A-Z]\d", text):
+        return None
+    return int(text[:2]), int(text[2], 36), int(text[3])
+
+
+def project_runtime_version(project_file: Path | None, tool_version: str) -> tuple[str, str]:
+    """The 4D version that `"version": "4d"` anchors and GitLab support are judged against, and where it came from.
+
+    4D resolves a project against the runtime that runs it, but the analyzer runs tool4d, so the project's own
+    compatibilityVersion is the hint, never below the 21.0 floor: 2101 -> 21.1, 2120 -> 21R2, 2130 -> 21R3. A project
+    without a readable compatibilityVersion keeps the version of the tool4d that analyzes it. GitLab components are
+    a 21 R3 feature: they resolve for 2130 and above and are incomplete below."""
+    value = None
+    if project_file is not None:
+        try:
+            value = json.loads(project_file.read_text(encoding="utf-8-sig")).get("compatibilityVersion")
+        except (OSError, ValueError, AttributeError):
+            value = None
+    decoded = decode_compatibility(value)
+    if decoded is None:
+        return runtime_version(tool_version), "tool4d"
+    major, release, minor = max(decoded, RUNTIME_FLOOR)
+    version = f"{major}.{minor}" if release == 0 else f"{major}R{release}"
+    source = f"compatibilityVersion {value}" + (" (raised to the 21.0 floor)" if decoded < RUNTIME_FLOOR else "")
+    return version, source
+
+
 def _local_source(entry: dict, package: Path, workspace: Path | None) -> tuple[Path | None, str | None]:
     """Return the folder to copy for a local component, or the reason it is not installed."""
     declared = repr(entry["local"]) if entry.get("local") else "with no path"
@@ -160,7 +197,8 @@ def _local_source(entry: dict, package: Path, workspace: Path | None) -> tuple[P
 def install(package: Path, version: str, temporary: Path, *, offline: bool = False,
             token: str | None = None, script: Path | None = None,
             lock_key: str | None = None, workspace: Path | None = None,
-            manager: str = "python", manager_path: str | os.PathLike | None = None) -> tuple[dict, str | None]:
+            manager: str = "python", manager_path: str | os.PathLike | None = None,
+            project_file: Path | None = None) -> tuple[dict, str | None]:
     """Resolve and install dependencies for the workspace copy `package`.
 
     Local (`path`) components are installed only when they resolve inside `workspace`, the analysis copy of
@@ -177,6 +215,7 @@ def install(package: Path, version: str, temporary: Path, *, offline: bool = Fal
         executable = [str(native_manager(manager_path)), "install"]
     else:
         executable = [sys.executable, str(script or script_path())]
+    runtime, runtime_source = project_runtime_version(project_file, version)
     output = temporary / "dependencies-report.json"
     lock = package / f"userPreferences.{LOCK_USER}" / "dependencies-lock.json"
     saved = cache_directory() / "locks" / f"{_sha256(lock_key.encode())[:32]}.json" if lock_key else None
@@ -184,7 +223,7 @@ def install(package: Path, version: str, temporary: Path, *, offline: bool = Fal
         lock.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(saved, lock)
     command = [*executable, "--project", str(package), "--runtime", "tool4d",
-               "--runtime-version", runtime_version(version), "--home", str(temporary / "home"),
+               "--runtime-version", runtime, "--home", str(temporary / "home"),
                "--user", LOCK_USER, "--output", str(output)]
     if offline:
         command.append("--offline")
@@ -205,7 +244,8 @@ def install(package: Path, version: str, temporary: Path, *, offline: bool = Fal
         os.replace(staging, saved)
     summary = {
         "resolved": report.get("resolved", {}), "token": bool(token), "offline": offline,
-        "manager": manager, "archiveStore": report.get("archiveStore"), "warnings": report.get("warnings", []),
+        "manager": manager, "runtimeVersion": runtime, "runtimeVersionSource": runtime_source,
+        "archiveStore": report.get("archiveStore"), "warnings": report.get("warnings", []),
         "incomplete": report.get("incomplete", []), "installed": [], "providedByComponents": [],
         "reuse": {},
     }

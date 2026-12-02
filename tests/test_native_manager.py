@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import re
 import os
 from pathlib import Path
 import shutil
@@ -172,3 +173,59 @@ class NativeManagerEndToEnd(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProjectRuntimeVersion(unittest.TestCase):
+    """The runtime version for `"version": "4d"` anchors and GitLab support comes from compatibilityVersion."""
+
+    def project(self, value, raw=None):
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, True)
+        file = directory / "P.4DProject"
+        file.write_text(raw if raw is not None else json.dumps({"compatibilityVersion": value}))
+        return file
+
+    def test_decoding_is_by_tuple_not_by_number(self):
+        for value, expected in ((2100, "21.0"), (2101, "21.1"), (2102, "21.2"), (2120, "21R2"), (2130, "21R3"),
+                                (2150, "21R5"), ("21A0", "21R10"), (2201, "22.1"), (2230, "22R3")):
+            with self.subTest(value=value):
+                version, _ = dependencies.project_runtime_version(self.project(value), "21.0 build 21.100422")
+                self.assertEqual(version, expected)
+
+    def test_21_0_is_the_floor(self):
+        for value in (2000, 2009, "20A0", 1900):
+            with self.subTest(value=value):
+                version, source = dependencies.project_runtime_version(self.project(value), "21.0 build 21.100422")
+                self.assertEqual(version, "21.0")
+                self.assertIn("21.0 floor", source)
+
+    def test_an_unreadable_compatibility_version_keeps_the_tool4d_version(self):
+        for file in (self.project(None, raw="{}"), self.project(None, raw="not json"), self.project("abc"),
+                     self.project(21300), None):
+            with self.subTest(file=file):
+                self.assertEqual(dependencies.project_runtime_version(file, "21R5 build 1"), ("21R5", "tool4d"))
+
+    def test_install_passes_the_project_runtime_version_and_records_it(self):
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, True)
+        package = directory / "package"
+        package.mkdir()
+        project = self.project(2130)
+        executable = directory / "4d-components"
+        executable.write_text("#!/bin/sh\n")
+        executable.chmod(0o755)
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            Path(command[command.index("--output") + 1]).write_text(json.dumps({"incomplete": [], "dependencies": {}}))
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch("sonar4d.dependencies.subprocess.run", fake_run), \
+                patch("sonar4d.dependencies.cache_directory", return_value=directory / "cache"):
+            summary, blocker = dependencies.install(package, "21.0 build 21.100422", directory, manager="native",
+                                                    manager_path=executable, project_file=project)
+        self.assertIsNone(blocker)
+        self.assertEqual(calls[0][calls[0].index("--runtime-version") + 1], "21R3")
+        self.assertEqual((summary["runtimeVersion"], summary["runtimeVersionSource"]),
+                         ("21R3", "compatibilityVersion 2130"))
