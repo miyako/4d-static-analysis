@@ -33,7 +33,14 @@ func TestDifferentialGitLab(t *testing.T) {
 			setup(w)
 			w.declare(`{"G": {"gitlab": "grp/wavplay"}}`)
 		}, steps: []step{
+			// What the analyzer passes for compatibilityVersion 2100, 2101, 2102 and 2120: GitLab is a 21 R3 feature.
+			{args: []string{"--runtime-version", "21.0"}, wantExit: 3},
+			{args: []string{"--runtime-version", "21.1"}, wantExit: 3},
 			{args: []string{"--runtime-version", "21.2"}, wantExit: 3},
+			{args: []string{"--runtime-version", "21R2"}, wantExit: 3},
+			// ... and for 2130 and 2150: supported.
+			{args: []string{"--runtime-version", "21R3"}, wantTags: map[string]string{"G": "2.0.0"}},
+			{args: []string{"--runtime-version", "21R5"}, wantTags: map[string]string{"G": "2.0.0"}},
 			{args: []string{"--runtime-version", "20R5"}, wantExit: 3},
 			{args: []string{"--runtime-version", "22"}, wantTags: map[string]string{"G": "2.0.0"}},
 			{args: []string{}, wantTags: map[string]string{"G": "2.0.0"}},

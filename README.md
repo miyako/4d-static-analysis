@@ -314,6 +314,15 @@ analysis copy and adds a warning; relative paths in it then resolve from the
 analysis root. Without one, an empty `environment4d.json` is placed there so
 that no file above the temporary folder is picked up.
 
+**Runtime version.** `"version": "4d"` anchors and GitLab support are judged against the 4D version the project
+runs on. The analyzer runs tool4d, so it takes that version from the project's own `compatibilityVersion`
+in the `.4DProject` file, never below the 21.0 floor: `2101` is 21.1, `2120` is 21 R2, `2130` is 21 R3, `20A0` and
+anything older are 21.0. A project without a readable `compatibilityVersion` keeps the version of the tool4d that
+analyzes it. GitLab components are a 21 R3 feature, so they resolve for `2130` and above; for an older
+`compatibilityVersion` a GitLab dependency makes the analysis incomplete (exit `2`), as before. The version used and
+where it came from are recorded in `native-observation.json` (`dependencies.runtimeVersion` and
+`runtimeVersionSource`).
+
 | Option | Behavior |
 |--------|----------|
 | default | Resolve and download; reuse archives whose SHA-256 still matches |
