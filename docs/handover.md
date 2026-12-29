@@ -1,5 +1,11 @@
 # Handover: resuming the 4D component-dependency work
 
+> **Update 2026-12-29:** Windows Authenticode signing now runs through the central
+> [`miyako/4d-windows-signing`](https://github.com/miyako/4d-windows-signing) service. Both Windows executables are
+> enrolled in its policy (`4d-components.exe`, `4d-components-arm64.exe`), and the Release workflow signs, verifies and
+> packages them from the central service. The Windows-secret and "pending" statements below are historical; the
+> current process is in [`releasing.md`](releasing.md).
+
 Written 2026-12-04, after v0.5.0 was published. It replaces the handover issue #33 as the starting point for a fresh
 session. Read this file first, then [`component-manager-behavior.md`](component-manager-behavior.md) (the behavior spec),
 [`releasing.md`](releasing.md) (the release process) and issue #25 (the backlog). Everything below was checked against
@@ -56,8 +62,9 @@ Two interchangeable managers produce the same report, lock and archive-store for
 - The analyzer's runtime version for `"version": "4d"` anchors and for GitLab support comes from the project's
   `compatibilityVersion` (MMRL decoded as `(major, R, L)` tuples, floor 21.0; `2130` = 21 R3). GitLab is an official
   21 R3 feature: GitLab components resolve for `2130` and above and stay incomplete below. Implemented in #31.
-- Release notes must say Windows Authenticode signing is pending while the Windows secrets are unset; the Windows
-  archives are published as `-unsigned`. Signing and notarization of the macOS binaries are mandatory.
+- Windows binaries are signed by the central `miyako/4d-windows-signing` service; the repository policy lists the
+  exact uploaded files. The Windows archives are not `-unsigned`, and release notes must never call a binary
+  unsigned. Signing and notarization of the macOS binaries are mandatory.
 - Releases go through the Release workflow only. The version after 0.5.0 is the user's choice.
 
 ## Rules for the next session
@@ -73,8 +80,8 @@ Two interchangeable managers produce the same report, lock and archive-store for
   ignored by the managers.
 - Never ask for or print secret values. Repository secrets used by the Release workflow:
   `APPLE_DEVELOPER_ID_CERTIFICATE`, `APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD`,
-  `NOTARYTOOL_APPLE_ID`, `NOTARYTOOL_PASSWORD`, `NOTARYTOOL_TEAM_ID`; not set: `WINDOWS_CERTIFICATE_PFX_BASE64`,
-  `WINDOWS_CERTIFICATE_PASSWORD`.
+  `NOTARYTOOL_APPLE_ID`, `NOTARYTOOL_PASSWORD`, `NOTARYTOOL_TEAM_ID`. Windows signing needs no repository secret;
+  its authorization lives in the central policy.
 - Do not work around a denied permission or a blocked network host; ask the user.
 - Branches: develop on a single designated branch (previous sessions used `claude/keen-cannon-zn3luz`, reset to
   `origin/main` at the start of each piece of work) and do not create others. The stray remote branch
@@ -142,8 +149,8 @@ on a downloaded binary needs a macOS machine.
 4. **Re-run the real tool4d job against a released binary** (the downloaded, signed macOS binary) instead of a
    source build.
 5. **Keep the Python pin current**: re-run the differential tests against a changed `miyako/4D` script before re-pinning.
-6. **Windows Authenticode** once the user has a certificate: set the two Windows secrets, then dry-run first (the
-   `signtool` steps have never run).
+6. **Windows Authenticode** is done through `miyako/4d-windows-signing`; a dry run verified the signed artifacts.
+   If the uploaded file names or caller workflow change, update the central policy entry.
 7. **Linux tool4d backend** and a **real Windows arm64 run**.
 8. **Real-4D observations** of the behaviors the spec lists as unknown (needs a machine with real 4D).
 
@@ -152,10 +159,12 @@ Also pending: update #25 to say v0.5.0 shipped (the issue still describes the mi
 
 ## How the Release workflow works (`.github/workflows/release.yml`)
 
-Manual, from `main` (a dry run may start from any branch). Jobs: `check` (version files, notes, new tag, secrets, Go
-tests), `build` (6 targets), `sign-macos` (Developer ID codesign with hardened runtime and timestamp, then Apple
-notarization; status must be `Accepted`), `sign-windows` (skipped while Authenticode is pending) and `publish`
-(archives, `SHA256SUMS`, Sigstore bundles, build-provenance attestation, then `gh release create`). Dispatch:
+Manual, from `main` only (the central Windows signer authorizes `refs/heads/main`). Jobs: `check` (version files,
+notes, new tag, Apple secrets, Go tests), `build` (6 targets), `sign-macos` (Developer ID codesign with hardened
+runtime and timestamp, then Apple notarization; status must be `Accepted`), `windows-sign-input` (stages the two
+Windows executables), `windows-sign` (central reusable signer), `windows-verify` (checks the returned evidence and PE
+machine types) and `publish` (archives, `SHA256SUMS`, Sigstore bundles, build-provenance attestation, then
+`gh release create`). Dispatch:
 
 ```sh
 gh api -X POST repos/miyako/4d-static-analysis/actions/workflows/release.yml/dispatches \
