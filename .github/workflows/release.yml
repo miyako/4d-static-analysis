@@ -3,15 +3,14 @@ name: Release
 # Builds the standalone 4d-components executables, signs them and creates the GitHub release `v<version>` with the
 # notes in docs/release-notes/v<version>.md. Manual, from main only.
 #
-# Signing is MANDATORY. The workflow fails before building if a required secret is missing, and no release is created
-# unless every artifact is signed:
+# Signing is MANDATORY. The workflow fails before building if a required Apple secret is missing, and no release is
+# created unless every artifact is signed:
 #   * macOS: Developer ID Application signature with the hardened runtime and a secure timestamp, notarized by Apple
 #     (notarytool must report "Accepted").
-#   * Windows: Authenticode signature with an RFC 3161 timestamp (verified with signtool). PENDING: until the
-#     certificate secrets exist, Windows executables are published as `...-windows-<arch>-unsigned` archives, still
-#     covered by Sigstore and the attestation, and the release notes must say that Authenticode is pending.
+#   * Windows: Authenticode signature with an RFC 3161 timestamp through the central miyako/4d-windows-signing
+#     service. The signed binaries are verified from the service evidence before packaging.
 #   * Every archive and SHA256SUMS: Sigstore (cosign keyless) bundle, plus a GitHub build-provenance attestation.
-# Required secrets are documented in docs/releasing.md.
+# Required secrets and the signing service enrollment are documented in docs/releasing.md.
 on:
   workflow_dispatch:
     inputs:
@@ -32,8 +31,6 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
-    outputs:
-      windows: ${{ steps.check.outputs.windows }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -51,10 +48,8 @@ jobs:
           NOTARYTOOL_APPLE_ID: ${{ secrets.NOTARYTOOL_APPLE_ID }}
           NOTARYTOOL_PASSWORD: ${{ secrets.NOTARYTOOL_PASSWORD }}
           NOTARYTOOL_TEAM_ID: ${{ secrets.NOTARYTOOL_TEAM_ID }}
-          WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
-          if [[ "$PUBLISH" == true && "$GITHUB_REF" != refs/heads/main ]]; then echo "::error::A release is published from main only"; exit 1; fi
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then echo "::error::Release runs from main only (central Windows signing requires it)"; exit 1; fi
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::version must be x.y.z"; exit 1; fi
           if [[ "$PUBLISH" != true && "$PUBLISH" != false ]]; then echo "::error::publish must be true or false"; exit 1; fi
           missing=0
@@ -62,14 +57,6 @@ jobs:
                       NOTARYTOOL_APPLE_ID NOTARYTOOL_PASSWORD NOTARYTOOL_TEAM_ID; do
             if [[ -z "${!name}" ]]; then echo "::error::Required signing secret $name is not set (see docs/releasing.md)"; missing=1; fi
           done
-          # Authenticode is PENDING until a certificate is available: without both secrets Windows is not signed.
-          windows=true
-          for name in WINDOWS_CERTIFICATE_PFX_BASE64 WINDOWS_CERTIFICATE_PASSWORD; do
-            if [[ -z "${!name}" ]]; then windows=false; fi
-          done
-          if [[ "$windows" == false ]]; then
-            echo "::warning::Windows Authenticode signing is pending (secrets not set): Windows executables will be published unsigned"
-          fi
           # A dry run (publish=false) only builds, signs and notarizes: it creates no tag and no release, so the version
           # files, the release notes and the tag are checked only when publishing.
           if [[ "$PUBLISH" == true ]]; then
@@ -78,18 +65,13 @@ jobs:
             done
             notes="docs/release-notes/v$VERSION.md"
             test -f "$notes" || { echo "::error::$notes is missing"; exit 1; }
-            if [[ "$windows" == true ]]; then
-              if grep -qi "not signed\|unsigned" "$notes"; then
-                echo "::error::The release notes say the binaries are unsigned, but they will be signed"; exit 1
-              fi
-            elif ! grep -qi "authenticode" "$notes" || ! grep -qi "pending" "$notes"; then
-              echo "::error::Windows is unsigned: the release notes must say that Windows Authenticode signing is pending"; exit 1
+            if grep -qi "not signed\|unsigned" "$notes"; then
+              echo "::error::The release notes say the binaries are unsigned, but every platform is signed"; exit 1
             fi
             if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
               echo "::error::Tag v$VERSION already exists"; exit 1
             fi
           fi
-          echo "windows=$windows" >> "$GITHUB_OUTPUT"
           exit $missing
       - name: Tests
         working-directory: components
@@ -203,42 +185,81 @@ jobs:
           path: in/*/*/*
           if-no-files-found: error
 
-  sign-windows:
+  windows-sign-input:
     needs: [check, build]
-    if: needs.check.outputs.windows == 'true'
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+      artifact-digest: ${{ steps.unsigned.outputs.artifact-digest }}
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: bin-windows-*
-          path: in
-      - name: Sign with Authenticode and verify
+          name: bin-windows-amd64
+          path: in/amd64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-windows-arm64
+          path: in/arm64
+      - name: Stage the Windows executables for central signing
         shell: bash
-        env:
-          WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
           set -euo pipefail
-          signtool="$(find "/c/Program Files (x86)/Windows Kits/10/bin" -name signtool.exe -path '*x64*' | sort | tail -n1)"
-          test -n "$signtool" || { echo "::error::signtool.exe not found"; exit 1; }
-          pfx="$RUNNER_TEMP/certificate.pfx"
-          echo "$WINDOWS_CERTIFICATE_PFX_BASE64" | base64 --decode > "$pfx"
-          trap 'rm -f "$pfx"' EXIT
-          for exe in in/bin-windows-*/windows-*/4d-components.exe; do
-            "$signtool" sign //f "$(cygpath -w "$pfx")" //p "$WINDOWS_CERTIFICATE_PASSWORD" \
-              //fd sha256 //tr http://timestamp.digicert.com //td sha256 "$(cygpath -w "$exe")"
-            "$signtool" verify //pa //v "$(cygpath -w "$exe")"
-          done
-      - uses: actions/upload-artifact@v4
+          mkdir -p unsigned
+          cp in/amd64/windows-amd64/4d-components.exe unsigned/4d-components.exe
+          cp in/arm64/windows-arm64/4d-components.exe unsigned/4d-components-arm64.exe
+          ls -l unsigned
+      - name: Upload the unsigned Windows executables
+        id: unsigned
+        uses: actions/upload-artifact@v4
         with:
-          name: signed-windows
-          path: in/*/*/*
+          name: windows-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: unsigned
           if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  windows-sign:
+    needs: [check, windows-sign-input]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: miyako/4d-windows-signing/.github/workflows/sign-windows.yml@64b109de5473650452815bffe045dc2006abfaf4
+    with:
+      unsigned-artifact-id: ${{ needs.windows-sign-input.outputs.artifact-id }}
+      unsigned-artifact-digest: ${{ needs.windows-sign-input.outputs.artifact-digest }}
+
+  windows-verify:
+    needs: [check, build, windows-sign-input, windows-sign]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the exact signed Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.windows-sign.outputs.signed-artifact-id }}
+          path: signed-windows
+          merge-multiple: true
+      - name: Download the exact staged unsigned Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.windows-sign-input.outputs.artifact-id }}
+          path: unsigned-windows
+          merge-multiple: true
+      - name: Verify the central signing artifact and evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED_ARTIFACT_ID: ${{ needs.windows-sign.outputs.signed-artifact-id }}
+          SIGNED_ARTIFACT_DIGEST: ${{ needs.windows-sign.outputs.signed-artifact-digest }}
+          UNSIGNED_ARTIFACT_ID: ${{ needs.windows-sign-input.outputs.artifact-id }}
+          UNSIGNED_ARTIFACT_DIGEST: ${{ needs.windows-sign-input.outputs.artifact-digest }}
+        run: |
+          python3 scripts/verify-signed-windows.py signed-windows --unsigned-root unsigned-windows
 
   publish:
-    needs: [check, build, sign-macos, sign-windows]
-    # Windows Authenticode is pending: its signing job is skipped when the certificate secrets are absent.
-    if: ${{ !cancelled() && needs.sign-macos.result == 'success' && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped') }}
+    needs: [check, build, sign-macos, windows-sign, windows-verify]
+    if: ${{ !cancelled() && needs.sign-macos.result == 'success' && needs.windows-verify.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -249,6 +270,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - name: Download the exact signed Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.windows-sign.outputs.signed-artifact-id }}
+          path: signed-windows
+          merge-multiple: true
       - name: Package (signed binaries only for macOS and Windows)
         shell: bash
         run: |
@@ -257,15 +284,9 @@ jobs:
           # Linux binaries come straight from the build; macOS and Windows only from the signing jobs.
           for dir in artifacts/bin-linux-*; do cp -R "$dir"/* stage/; done
           for sub in artifacts/signed-darwin/*; do cp -R "$sub"/* stage/; done
-          if [[ -d artifacts/signed-windows ]]; then
-            for sub in artifacts/signed-windows/*; do cp -R "$sub"/* stage/; done
-          else
-            # Authenticode is pending: the unsigned Windows executables are published, and named as such.
-            echo "::warning::Publishing UNSIGNED Windows executables (Authenticode signing is pending)"
-            for dir in artifacts/bin-windows-*; do
-              for sub in "$dir"/*; do cp -R "$sub" "stage/$(basename "$sub")-unsigned"; done
-            done
-          fi
+          mkdir -p stage/windows-amd64 stage/windows-arm64
+          cp signed-windows/signed/4d-components.exe stage/windows-amd64/4d-components.exe
+          cp signed-windows/signed/4d-components-arm64.exe stage/windows-arm64/4d-components.exe
           ls -R stage
           for platform in stage/*; do
             name="4d-components-$VERSION-$(basename "$platform")"

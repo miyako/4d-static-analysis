@@ -69,4 +69,3 @@ jobs:
           except (KeyError, ValueError, TypeError, OSError, urllib.error.URLError, binascii.Error):
               raise SystemExit("OIDC subject probe failed; no token or subject was printed")
           PY
-
